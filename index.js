@@ -1,13 +1,30 @@
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 const express = require('express');
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const cors = require('cors');
+const crypto = require('crypto');
+const fs = require('fs');
+const multer = require('multer');
+const sanitizeHtml = require('sanitize-html');
 const User = require('./models/User');
 const ReviewData = require('./models/ReviewData');
+const BlogPost = require('./models/BlogPost');
 
 const app = express();
+const PORT = process.env.PORT || 3000;
+const isHosted = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
+const backendPublicUrl = (
+    process.env.BACKEND_PUBLIC_URL ||
+    (isHosted ? 'https://backend-v8t8.onrender.com' : `http://localhost:${PORT}`)
+).replace(/\/+$/, '');
+const blogImageDirectory = path.join(__dirname, 'uploads', 'blog-images');
+const blogImageUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 5 * 1024 * 1024, files: 1 }
+}).single('image');
 
 const contactFormDataSchema = new mongoose.Schema({}, {
     strict: false,
@@ -15,116 +32,106 @@ const contactFormDataSchema = new mongoose.Schema({}, {
 });
 const ContactFormData = mongoose.model('ContactFormData', contactFormDataSchema);
 
-// 1. Middlewares
-app.use(express.json()); // Frontend se aane wale JSON data ko padhne ke liye
-app.use(express.urlencoded({ extended: true })); // HTML Form data ke liye
-
-// CORS Setup (Apne frontend ke URLs yahan add karein)
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 app.use(cors({
-    origin: ['http://127.0.0.1:5500', 'http://localhost:5500', 'https://lownotes.vercel.app', "*"],
+    origin(origin, callback) {
+        if (!origin) return callback(null, true);
+        let parsedOrigin;
+        try {
+            parsedOrigin = new URL(origin);
+        } catch {
+            return callback(null, false);
+        }
+        const isLocalOrigin = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsedOrigin.hostname);
+        const isLiveOrigin = parsedOrigin.origin === 'https://lownotes.vercel.app';
+        return callback(null, isLocalOrigin || isLiveOrigin);
+    },
     credentials: true
 }));
+app.use('/uploads/blog-images', express.static(blogImageDirectory, {
+    maxAge: '7d',
+    setHeaders(response) {
+        response.setHeader('X-Content-Type-Options', 'nosniff');
+    }
+}));
 
-// 2. MongoDB Connection
 mongoose.connect(process.env.MONGO_URI)
     .then(() => console.log('MongoDB Connected Successfully'))
-    .catch((err) => console.error('MongoDB Connection Error:', err));
+    .catch((error) => console.error('MongoDB Connection Error:', error));
 
-// 3. Register Route (Naya user banane ke liye)
-// Token Verify Route
 app.get('/api/verify-token', (req, res) => {
-    // Header se token nikalein ("Bearer <token>")
-    const authHeader = req.headers['authorization'];
+    const authHeader = req.headers.authorization;
     const token = authHeader && authHeader.split(' ')[1];
-
-    if (!token) {
+    if (!token || !authHeader.startsWith('Bearer ')) {
         return res.status(401).json({ valid: false, message: 'No token provided' });
     }
 
-    // Secret key se token ki credibility check karein
-    jwt.verify(token, process.env.JWT_SECRET, (err, decodedUser) => {
-        if (err) {
+    jwt.verify(token, process.env.JWT_SECRET, (error, decodedUser) => {
+        if (error) {
             return res.status(403).json({ valid: false, message: 'Token invalid ya expire ho chuka hai' });
         }
-
-        // Token 100% sahi hai
-        res.status(200).json({ valid: true, user: decodedUser });
+        return res.status(200).json({ valid: true, user: decodedUser });
     });
 });
 
 app.post('/api/register', async (req, res) => {
     try {
         const { name, email, password } = req.body;
-
         if (typeof name !== 'string' || !name.trim()) {
             return res.status(400).json({ message: 'Name is required' });
         }
-
-        // Check karein ki user pehle se exist to nahi karta
-        const existingUser = await User.findOne({ email });
+        if (typeof email !== 'string' || !email.trim() ||
+            typeof password !== 'string' || password.length < 1) {
+            return res.status(400).json({ message: 'Valid email and password are required' });
+        }
+        const normalizedEmail = email.trim().toLowerCase();
+        const existingUser = await User.findOne({ email: normalizedEmail });
         if (existingUser) {
             return res.status(400).json({ message: 'User already exists!' });
         }
-
-        // Password ko encrypt (hash) karein
-        const salt = await bcrypt.genSalt(10);
-        const hashedPassword = await bcrypt.hash(password, salt);
-
-        // Naya user save karein
+        const hashedPassword = await bcrypt.hash(password, 10);
         const newUser = new User({
             name: name.trim(),
-            email,
+            email: normalizedEmail,
             password: hashedPassword
         });
         await newUser.save();
-
-        res.status(201).json({ message: 'User registered successfully!' });
-        console.log('New user registered:', email); // Backend log
+        return res.status(201).json({ message: 'User registered successfully!' });
     } catch (error) {
-        res.status(500).json({ message: 'Server error', error: error.message });
+        console.error('Registration error:', error);
+        return res.status(500).json({ message: 'Server error' });
     }
 });
 
-// 4. Login Route (Data receive aur verify karne ke liye)
 app.post('/api/login', async (req, res) => {
     try {
-        console.log('Login request received:', req.body); // Backend log
         const { email, password } = req.body;
-        console.log('Login attempt for:', email); // Backend log
-
-        // User ko database mein dhundhein
-        const user = await User.findOne({ email });
-        if (!user) {
+        const user = await User.findOne({
+            email: typeof email === 'string' ? email.trim().toLowerCase() : ''
+        });
+        if (!user || typeof password !== 'string' || !(await bcrypt.compare(password, user.password))) {
             return res.status(400).json({ message: 'Invalid email or password' });
         }
-
-        // Password match karein
-        const isMatch = await bcrypt.compare(password, user.password);
-        if (!isMatch) {
-            return res.status(400).json({ message: 'Invalid email or password' });
-        }
-
-        // Login successful hone par JWT Token generate karein
         const token = jwt.sign(
             { userId: user._id, email: user.email, name: user.name },
             process.env.JWT_SECRET,
             { expiresIn: '10d' }
         );
-
-        res.status(200).json({
+        return res.status(200).json({
             message: 'Login successful!',
             token,
             user: { id: user._id, name: user.name, email: user.email }
         });
     } catch (error) {
-        res.status(500).json({ message: 'Server error', error: error.message });
+        console.error('Login error:', error);
+        return res.status(500).json({ message: 'Server error' });
     }
 });
 
 app.post('/api/reviewData', async (req, res) => {
     const authHeader = req.headers.authorization;
     const token = authHeader && authHeader.split(' ')[1];
-
     if (!token || !authHeader.startsWith('Bearer ')) {
         return res.status(401).json({ message: 'Bearer token is required' });
     }
@@ -132,20 +139,18 @@ app.post('/api/reviewData', async (req, res) => {
     let decodedUser;
     try {
         decodedUser = jwt.verify(token, process.env.JWT_SECRET);
-    } catch (error) {
+    } catch {
         return res.status(403).json({ message: 'Token invalid ya expire ho chuka hai' });
     }
-
-    if (!decodedUser || typeof decodedUser !== 'object' || typeof decodedUser.name !== 'string' || !decodedUser.name.trim()) {
+    if (!decodedUser || typeof decodedUser !== 'object' ||
+        typeof decodedUser.name !== 'string' || !decodedUser.name.trim()) {
         return res.status(401).json({ message: 'Token does not contain a valid user name' });
     }
-
     if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
         return res.status(400).json({ message: 'Review data is required' });
     }
-
     const { rating } = req.body;
-    if (typeof rating !== 'number' || !Number.isFinite(rating)) {
+    if (typeof rating !== 'number' && typeof rating !== 'string') {
         return res.status(400).json({ message: 'A valid rating is required' });
     }
 
@@ -165,10 +170,10 @@ app.post('/api/reviewData', async (req, res) => {
 });
 
 app.post('/api/contactFormData', async (req, res) => {
-    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length === 0) {
+    if (!req.body || typeof req.body !== 'object' ||
+        Array.isArray(req.body) || Object.keys(req.body).length === 0) {
         return res.status(400).json({ message: 'Contact form data is required' });
     }
-
     try {
         const contactFormData = await ContactFormData.create(req.body);
         return res.status(201).json({
@@ -181,8 +186,358 @@ app.post('/api/contactFormData', async (req, res) => {
     }
 });
 
-// 5. Server Start
-const PORT = process.env.PORT || 3000;
+function escapeRegex(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function toBlogSummary(post, frontendUrl) {
+    const imageUrl = post.imageUrl || '';
+    return {
+        id: post._id,
+        title: post.title,
+        slug: post.slug,
+        summary: post.summary,
+        author: post.author,
+        imageUrl: imageUrl.startsWith('/uploads/blog-images/')
+            ? `${backendPublicUrl}${imageUrl}`
+            : imageUrl,
+        tags: post.tags,
+        createdAt: post.createdAt,
+        url: `${frontendUrl}/blog-post.html?slug=${encodeURIComponent(post.slug)}`
+    };
+}
+
+function parseBlogUpload(req, res, next) {
+    blogImageUpload(req, res, (error) => {
+        if (!error) return next();
+        if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+            return res.status(413).json({ message: 'Cover image must be 5 MB or smaller' });
+        }
+        return res.status(400).json({ message: error.message || 'Unable to receive the cover image' });
+    });
+}
+
+function isStoredBlogImage(imageUrl) {
+    return typeof imageUrl === 'string' &&
+        /^\/uploads\/blog-images\/[a-f0-9]{32}\.(?:jpg|png|webp)$/.test(imageUrl);
+}
+
+async function saveBlogImage(file) {
+    const buffer = file.buffer;
+    let extension;
+    let expectedMimeType;
+    if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+        extension = '.jpg';
+        expectedMimeType = 'image/jpeg';
+    } else if (buffer.length >= 8 &&
+        buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+        extension = '.png';
+        expectedMimeType = 'image/png';
+    } else if (buffer.length >= 12 &&
+        buffer.toString('ascii', 0, 4) === 'RIFF' &&
+        buffer.toString('ascii', 8, 12) === 'WEBP') {
+        extension = '.webp';
+        expectedMimeType = 'image/webp';
+    } else {
+        const error = new Error('Choose a valid JPG, PNG, or WebP image');
+        error.statusCode = 400;
+        throw error;
+    }
+    if (file.mimetype !== expectedMimeType) {
+        const error = new Error('Image file type does not match its contents');
+        error.statusCode = 400;
+        throw error;
+    }
+
+    await fs.promises.mkdir(blogImageDirectory, { recursive: true });
+    const filename = `${crypto.randomBytes(16).toString('hex')}${extension}`;
+    await fs.promises.writeFile(path.join(blogImageDirectory, filename), buffer, { flag: 'wx' });
+    return `/uploads/blog-images/${filename}`;
+}
+
+async function cleanupBlogImageIfUnused(imageUrl) {
+    if (!isStoredBlogImage(imageUrl)) return '';
+    try {
+        if (await BlogPost.countDocuments({ imageUrl })) return '';
+        await fs.promises.unlink(path.join(blogImageDirectory, path.basename(imageUrl)));
+        return '';
+    } catch (error) {
+        if (error.code === 'ENOENT') return '';
+        console.error('Blog image cleanup error:', error);
+        return ' The old image file could not be removed from the server.';
+    }
+}
+
+async function removeNewBlogImage(imageUrl) {
+    if (!isStoredBlogImage(imageUrl)) return;
+    try {
+        await fs.promises.unlink(path.join(blogImageDirectory, path.basename(imageUrl)));
+    } catch (error) {
+        if (error.code !== 'ENOENT') console.error('Unable to remove an unclaimed blog image:', error);
+    }
+}
+
+const blogHtmlOptions = {
+    allowedTags: ['h2', 'h3', 'p', 'strong', 'em', 'u', 's', 'ol', 'ul', 'li', 'blockquote', 'a', 'br'],
+    allowedAttributes: { a: ['href', 'target', 'rel'] },
+    allowedSchemes: ['http', 'https', 'mailto']
+};
+
+function requireBlogAdmin(req, res, next) {
+    const configuredKey = process.env.BLOG_ADMIN_KEY;
+    const providedKey = req.get('x-admin-key') || '';
+    if (!configuredKey) {
+        return res.status(503).json({ message: 'Blog administration is not configured on the server' });
+    }
+    const expected = Buffer.from(configuredKey);
+    const provided = Buffer.from(providedKey);
+    if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) {
+        return res.status(401).json({ message: 'Valid admin key required' });
+    }
+    return next();
+}
+
+function getBlogInput(input) {
+    const { title, summary, body, author, imageUrl } = input || {};
+    let tags = input && input.tags;
+    if (typeof tags === 'string') {
+        try {
+            tags = JSON.parse(tags);
+        } catch {
+            return { error: 'Tags must be a valid list of text values' };
+        }
+    }
+    if (typeof title !== 'string' || !title.trim() ||
+        typeof summary !== 'string' || !summary.trim() ||
+        typeof body !== 'string' || !body.trim()) {
+        return { error: 'Title, summary, and article body are required' };
+    }
+    if (title.trim().length > 160 || summary.trim().length > 320 || body.length > 100000 ||
+        (typeof author === 'string' && author.trim().length > 100)) {
+        return { error: 'A text field exceeds the allowed length' };
+    }
+    if (imageUrl && typeof imageUrl !== 'string') {
+        return { error: 'Cover image must be an HTTPS URL or an uploaded blog image' };
+    }
+    if (imageUrl && !isStoredBlogImage(imageUrl)) {
+        try {
+            if (new URL(imageUrl).protocol !== 'https:') {
+                return { error: 'Cover image must be an HTTPS URL' };
+            }
+        } catch {
+            return { error: 'Cover image must be a valid HTTPS URL' };
+        }
+    }
+    if (tags !== undefined && (!Array.isArray(tags) || tags.length > 10 ||
+        tags.some((tag) => typeof tag !== 'string' || tag.trim().length > 40))) {
+        return { error: 'Tags must be up to 10 text values, each 40 characters or fewer' };
+    }
+
+    const safeBody = sanitizeHtml(body, blogHtmlOptions);
+    if (!sanitizeHtml(safeBody, { allowedTags: [], allowedAttributes: {} }).trim()) {
+        return { error: 'Article body must contain readable text' };
+    }
+    return {
+        value: {
+            title: title.trim(),
+            summary: summary.trim(),
+            body: safeBody,
+            author: typeof author === 'string' && author.trim()
+                ? author.trim()
+                : 'LegalNotes Editorial Team',
+            imageUrl: imageUrl || '',
+            tags: (tags || []).map((tag) => tag.trim()).filter(Boolean)
+        }
+    };
+}
+
+function slugFromTitle(title) {
+    const slug = title.toLowerCase()
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 100);
+    if (slug) return slug;
+    const titleHash = crypto.createHash('sha256')
+        .update(title.normalize('NFKC').trim().toLowerCase())
+        .digest('hex')
+        .slice(0, 12);
+    return `article-${titleHash}`;
+}
+
+const defaultFrontendUrl = isHosted
+    ? 'https://lownotes.vercel.app'
+    : 'http://127.0.0.1:5500';
+const frontendUrl = (process.env.FRONTEND_URL || defaultFrontendUrl).replace(/\/+$/, '');
+
+app.get('/api/blogs/search', async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (query.length < 2 || query.length > 100) {
+        return res.status(400).json({ message: 'Search query must be between 2 and 100 characters' });
+    }
+    try {
+        const expression = new RegExp(escapeRegex(query), 'i');
+        const posts = await BlogPost.find({
+            published: true,
+            $or: [
+                { title: expression },
+                { summary: expression },
+                { body: expression },
+                { tags: expression }
+            ]
+        }).sort({ createdAt: -1 }).limit(10)
+            .select('title slug summary author imageUrl tags createdAt');
+        return res.json({
+            query,
+            results: posts.map((post) => toBlogSummary(post, frontendUrl))
+        });
+    } catch (error) {
+        console.error('Blog search error:', error);
+        return res.status(500).json({ message: 'Unable to search blog posts' });
+    }
+});
+
+app.get('/api/blogs', async (req, res) => {
+    const requestedLimit = Number.parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 50) : 20;
+    const page = Math.max(Number.parseInt(req.query.page, 10) || 1, 1);
+    try {
+        const [posts, total] = await Promise.all([
+            BlogPost.find({ published: true })
+                .sort({ createdAt: -1 })
+                .skip((page - 1) * limit)
+                .limit(limit)
+                .select('title slug summary author imageUrl tags createdAt'),
+            BlogPost.countDocuments({ published: true })
+        ]);
+        return res.json({
+            results: posts.map((post) => toBlogSummary(post, frontendUrl)),
+            pagination: { page, limit, total, pages: Math.ceil(total / limit) }
+        });
+    } catch (error) {
+        console.error('Blog listing error:', error);
+        return res.status(500).json({ message: 'Unable to load blog posts' });
+    }
+});
+
+app.get('/api/blogs/:slug', async (req, res) => {
+    try {
+        const post = await BlogPost.findOne({ slug: req.params.slug, published: true });
+        if (!post) return res.status(404).json({ message: 'Blog post not found' });
+        return res.json({
+            ...toBlogSummary(post, frontendUrl),
+            body: sanitizeHtml(post.body, blogHtmlOptions),
+            updatedAt: post.updatedAt
+        });
+    } catch (error) {
+        console.error('Blog post lookup error:', error);
+        return res.status(500).json({ message: 'Unable to load this blog post' });
+    }
+});
+
+app.get('/api/admin/blogs', requireBlogAdmin, async (req, res) => {
+    try {
+        const posts = await BlogPost.find().sort({ updatedAt: -1 })
+            .select('title slug summary body author imageUrl tags createdAt updatedAt published');
+        return res.json({
+            results: posts.map((post) => ({
+                ...toBlogSummary(post, frontendUrl),
+                storedImageUrl: post.imageUrl,
+                body: sanitizeHtml(post.body, blogHtmlOptions),
+                updatedAt: post.updatedAt,
+                published: post.published
+            }))
+        });
+    } catch (error) {
+        console.error('Admin blog listing error:', error);
+        return res.status(500).json({ message: 'Unable to load blog posts' });
+    }
+});
+
+app.post('/api/admin/blogs', requireBlogAdmin, parseBlogUpload, async (req, res) => {
+    const parsed = getBlogInput(req.body);
+    if (parsed.error) return res.status(400).json({ message: parsed.error });
+    const slug = slugFromTitle(parsed.value.title);
+    let uploadedImageUrl = '';
+    try {
+        if (req.file) {
+            uploadedImageUrl = await saveBlogImage(req.file);
+            parsed.value.imageUrl = uploadedImageUrl;
+        }
+        const post = await BlogPost.create({ ...parsed.value, slug });
+        return res.status(201).json({
+            message: 'Blog published successfully',
+            post: toBlogSummary(post, frontendUrl)
+        });
+    } catch (error) {
+        if (uploadedImageUrl) await removeNewBlogImage(uploadedImageUrl);
+        if (error.statusCode) return res.status(error.statusCode).json({ message: error.message });
+        if (error && error.code === 11000) {
+            return res.status(409).json({ message: 'A blog with this title already exists; choose a different title' });
+        }
+        console.error('Blog publishing error:', error);
+        return res.status(500).json({ message: 'Unable to publish blog post' });
+    }
+});
+
+app.put('/api/admin/blogs/:id', requireBlogAdmin, parseBlogUpload, async (req, res) => {
+    const parsed = getBlogInput(req.body);
+    if (parsed.error) return res.status(400).json({ message: parsed.error });
+    const slug = slugFromTitle(parsed.value.title);
+    let uploadedImageUrl = '';
+    try {
+        const previousPost = await BlogPost.findById(req.params.id);
+        if (!previousPost) return res.status(404).json({ message: 'Blog post not found' });
+        if (req.file) {
+            uploadedImageUrl = await saveBlogImage(req.file);
+            parsed.value.imageUrl = uploadedImageUrl;
+        }
+        const post = await BlogPost.findByIdAndUpdate(
+            req.params.id,
+            { ...parsed.value, slug },
+            { new: true, runValidators: true }
+        );
+        if (!post) {
+            if (uploadedImageUrl) await removeNewBlogImage(uploadedImageUrl);
+            return res.status(404).json({ message: 'Blog post not found' });
+        }
+        const cleanupMessage = previousPost.imageUrl !== post.imageUrl
+            ? await cleanupBlogImageIfUnused(previousPost.imageUrl)
+            : '';
+        return res.json({
+            message: `Blog updated successfully.${cleanupMessage}`,
+            post: toBlogSummary(post, frontendUrl)
+        });
+    } catch (error) {
+        if (uploadedImageUrl) await removeNewBlogImage(uploadedImageUrl);
+        if (error.statusCode) return res.status(error.statusCode).json({ message: error.message });
+        if (error && error.code === 11000) {
+            return res.status(409).json({ message: 'A blog with this title already exists; choose a different title' });
+        }
+        if (error && error.name === 'CastError') {
+            return res.status(400).json({ message: 'Invalid blog post ID' });
+        }
+        console.error('Blog update error:', error);
+        return res.status(500).json({ message: 'Unable to update blog post' });
+    }
+});
+
+app.delete('/api/admin/blogs/:id', requireBlogAdmin, async (req, res) => {
+    try {
+        const post = await BlogPost.findByIdAndDelete(req.params.id);
+        if (!post) return res.status(404).json({ message: 'Blog post not found' });
+        const cleanupMessage = await cleanupBlogImageIfUnused(post.imageUrl);
+        return res.json({ message: `Blog deleted successfully.${cleanupMessage}` });
+    } catch (error) {
+        if (error && error.name === 'CastError') {
+            return res.status(400).json({ message: 'Invalid blog post ID' });
+        }
+        console.error('Blog deletion error:', error);
+        return res.status(500).json({ message: 'Unable to delete blog post' });
+    }
+});
+
 app.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
 });
