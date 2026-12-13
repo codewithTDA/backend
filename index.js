@@ -18,7 +18,7 @@ const PORT = process.env.PORT || 3000;
 const isHosted = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
 const backendPublicUrl = (
     process.env.BACKEND_PUBLIC_URL ||
-    (isHosted ? 'https://backend-v8t8.onrender.com' : `http://localhost:${PORT}`)
+    (isHosted ? 'https://backend-c1r9.onrender.com' : `http://localhost:${PORT}`)
 ).replace(/\/+$/, '');
 const blogImageDirectory = path.join(__dirname, 'uploads', 'blog-images');
 const blogImageUpload = multer({
