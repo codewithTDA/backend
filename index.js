@@ -12,6 +12,7 @@ const sanitizeHtml = require('sanitize-html');
 const User = require('./models/User');
 const ReviewData = require('./models/ReviewData');
 const BlogPost = require('./models/BlogPost');
+const ICTAnswer = require('./models/ICTAnswer');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -183,6 +184,32 @@ app.post('/api/contactFormData', async (req, res) => {
     } catch (error) {
         console.error('Contact form submission error:', error);
         return res.status(500).json({ message: 'Unable to save contact form data' });
+    }
+});
+
+app.get('/api/ictanswer', async (req, res) => {
+    try {
+        const answers = await ICTAnswer.find({ published: true })
+            .sort({ questionNumber: 1 })
+            .select('questionNumber slug question summary');
+        return res.json({ results: answers });
+    } catch (error) {
+        console.error('ICT answers listing error:', error);
+        return res.status(500).json({ message: 'Unable to load contract-law questions' });
+    }
+});
+
+app.get('/api/ictanswer/:slug', async (req, res) => {
+    try {
+        const answer = await ICTAnswer.findOne({
+            slug: req.params.slug,
+            published: true
+        }).select('-__v');
+        if (!answer) return res.status(404).json({ message: 'Question answer not found' });
+        return res.json(answer);
+    } catch (error) {
+        console.error('ICT answer lookup error:', error);
+        return res.status(500).json({ message: 'Unable to load this answer' });
     }
 });
 
