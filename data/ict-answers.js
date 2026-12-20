@@ -1,5 +1,3 @@
-const sourceUrl = 'https://www.lawjunction.co.in/2023/09/50-sample-question-from-indian-contract.html';
-
 const records = [
     ['contract-under-act', 'When does an agreement become a contract?', 'The statutory definition and the requirements for legal enforceability.', 'Section 2(h) defines a contract as an agreement enforceable by law. Section 10 identifies the core requirements: free consent, competent parties, lawful consideration, lawful object, and no rule expressly making the agreement void. Offer and acceptance must create a sufficiently certain promise. Whether an arrangement is intended to have legal consequences depends on its terms and context; a social understanding is not automatically a contract. Other statutes may add writing, registration, licensing, or consumer-protection requirements. A claimant ordinarily must establish the agreement, its terms, performance or readiness to perform, breach, and the relief sought.', 'Balfour v Balfour', '[1919] 2 KB 571', 'An ordinary domestic arrangement may lack intention to create legal relations; intention is assessed from context.'],
     ['valid-contract-elements', 'What conditions generally make a contract valid?', 'A practical checklist based principally on section 10 of the Act.', 'A valid contract normally requires a lawful offer and an absolute acceptance, parties competent under section 11, consent that is free under sections 13–14, lawful consideration and object under section 23, and terms sufficiently certain to enforce. The agreement must not fall within the Act’s void-agreement provisions. Compliance with formalities imposed by another law can also matter: section 10 preserves statutory requirements for writing, witnesses, and registration. The checklist is not a substitute for examining the transaction and applicable special legislation. A defect may make an agreement void, voidable, unenforceable, or subject to a statutory remedy, depending on the provision involved.', 'Mohori Bibee v Dharmodas Ghose', '(1903) 30 IA 114', 'A minor’s agreement is void from the outset; competence is a prerequisite to contractual enforcement.'],
@@ -60,6 +58,5 @@ module.exports = records.map(([slug, question, summary, answer, judgmentName, ci
     summary,
     answer,
     landmarkJudgments: [{ name: judgmentName, citation, principle }],
-    sourceUrl,
     published: true
 }));

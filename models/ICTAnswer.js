@@ -37,11 +37,6 @@ const ictAnswerSchema = new mongoose.Schema({
     citation: { type: String, trim: true, default: '' },
     principle: { type: String, required: true, trim: true }
   }],
-  sourceUrl: {
-    type: String,
-    trim: true,
-    default: 'https://www.lawjunction.co.in/2023/09/50-sample-question-from-indian-contract.html'
-  },
   published: {
     type: Boolean,
     default: true

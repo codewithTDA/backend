@@ -13,7 +13,7 @@ async function seedAnswers() {
     const operations = answers.map((answer) => ({
         updateOne: {
             filter: { slug: answer.slug },
-            update: { $set: answer },
+            update: { $set: answer, $unset: { sourceUrl: '' } },
             upsert: true
         }
     }));
