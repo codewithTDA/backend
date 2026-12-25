@@ -295,7 +295,10 @@ app.get('/api/ictanswer/:slug', async (req, res) => {
                 : [{ language }]
         }).select('-__v');
         if (!answer) return res.status(404).json({ message: 'Question answer not found' });
-        return res.json(answer);
+        return res.json({
+            ...answer.toObject(),
+            answer: sanitizeHtml(answer.answer, blogHtmlOptions)
+        });
     } catch (error) {
         console.error('ICT answer lookup error:', error);
         return res.status(500).json({ message: 'Unable to load this answer' });
@@ -418,11 +421,14 @@ function getQuestionInput(input) {
     const subject = typeof input.subject === 'string' ? input.subject.trim() : '';
     const question = typeof input.question === 'string' ? input.question.trim() : '';
     const summary = typeof input.summary === 'string' ? input.summary.trim() : '';
-    const answer = typeof input.answer === 'string' ? input.answer.trim() : '';
+    const answer = typeof input.answer === 'string'
+        ? sanitizeHtml(input.answer.trim(), blogHtmlOptions)
+        : '';
+    const answerText = sanitizeHtml(answer, { allowedTags: [], allowedAttributes: {} }).trim();
     if (!['en', 'hi'].includes(language)) {
         return { error: 'Language must be en or hi' };
     }
-    if (!subject || !question || !answer) {
+    if (!subject || !question || !answerText) {
         return { error: 'Subject, question, and answer are required' };
     }
     if (subject.length > 120 || question.length > 300 ||
@@ -678,6 +684,20 @@ app.get('/api/blogs/:slug', async (req, res) => {
     } catch (error) {
         console.error('Blog post lookup error:', error);
         return res.status(500).json({ message: 'Unable to load this blog post' });
+    }
+});
+
+app.delete('/api/admin/ictanswer/:slug', requireAdminKey, async (req, res) => {
+    try {
+        const question = await ICTAnswer.findOneAndDelete({
+            slug: req.params.slug,
+            published: true
+        });
+        if (!question) return res.status(404).json({ message: 'Question not found' });
+        return res.json({ message: 'Question deleted successfully' });
+    } catch (error) {
+        console.error('Question deletion error:', error);
+        return res.status(500).json({ message: 'Unable to delete question' });
     }
 });
 
