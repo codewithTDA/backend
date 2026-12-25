@@ -4,7 +4,6 @@ const ictAnswerSchema = new mongoose.Schema({
   questionNumber: {
     type: Number,
     required: true,
-    unique: true,
     min: 1
   },
   slug: {
@@ -13,6 +12,19 @@ const ictAnswerSchema = new mongoose.Schema({
     unique: true,
     trim: true,
     lowercase: true
+  },
+  language: {
+    type: String,
+    enum: ['en', 'hi'],
+    default: 'en',
+    required: true
+  },
+  subject: {
+    type: String,
+    required: true,
+    trim: true,
+    maxlength: 120,
+    default: 'Indian Contract Act, 1872'
   },
   question: {
     type: String,
@@ -42,5 +54,7 @@ const ictAnswerSchema = new mongoose.Schema({
     default: true
   }
 }, { timestamps: true, collection: 'ictanswer' });
+
+ictAnswerSchema.index({ language: 1, subject: 1, questionNumber: 1 }, { unique: true });
 
 module.exports = mongoose.model('ICTAnswer', ictAnswerSchema);

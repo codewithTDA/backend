@@ -10,10 +10,18 @@ async function seedAnswers() {
     }
 
     await mongoose.connect(process.env.MONGO_URI);
+    await ICTAnswer.syncIndexes();
     const operations = answers.map((answer) => ({
         updateOne: {
             filter: { slug: answer.slug },
-            update: { $set: answer, $unset: { sourceUrl: '' } },
+            update: {
+                $set: {
+                    ...answer,
+                    language: 'en',
+                    subject: 'Indian Contract Act, 1872'
+                },
+                $unset: { sourceUrl: '' }
+            },
             upsert: true
         }
     }));

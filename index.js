@@ -14,6 +14,11 @@ const ReviewData = require('./models/ReviewData');
 const BlogPost = require('./models/BlogPost');
 const ICTAnswer = require('./models/ICTAnswer');
 
+const questionSubjectSuggestions = [
+    'Indian Contract Act, 1872',
+    'OSH Code, 2020'
+];
+
 const app = express();
 const PORT = process.env.PORT || 3000;
 const isHosted = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
@@ -188,22 +193,106 @@ app.post('/api/contactFormData', async (req, res) => {
 });
 
 app.get('/api/ictanswer', async (req, res) => {
+    const language = req.query.language === undefined
+        ? 'en'
+        : typeof req.query.language === 'string'
+            ? req.query.language.trim().toLowerCase()
+            : '';
+    const subject = req.query.subject === undefined
+        ? ''
+        : typeof req.query.subject === 'string'
+            ? req.query.subject.trim()
+            : null;
+    if (!['en', 'hi'].includes(language)) {
+        return res.status(400).json({ message: 'Language must be en or hi' });
+    }
+    if (subject === null) {
+        return res.status(400).json({ message: 'Subject must be a single string' });
+    }
+
+    const conditions = [{
+        $or: language === 'en'
+            ? [{ language: 'en' }, { language: { $exists: false } }]
+            : [{ language }]
+    }];
+    if (subject) {
+        const subjectConditions = language === 'en' &&
+            subject === 'Indian Contract Act, 1872'
+            ? [{ subject }, { subject: { $exists: false } }]
+            : [{ subject }];
+        conditions.push({
+            $or: subjectConditions
+        });
+    }
+
     try {
-        const answers = await ICTAnswer.find({ published: true })
+        const answers = await ICTAnswer.find({
+            published: true,
+            $and: conditions
+        })
             .sort({ questionNumber: 1 })
-            .select('questionNumber slug question summary');
-        return res.json({ results: answers });
+            .select('questionNumber slug question summary language subject')
+            .lean();
+        return res.json({
+            language,
+            results: answers.map((answer) => ({
+                ...answer,
+                language: answer.language || 'en',
+                subject: answer.subject || 'Indian Contract Act, 1872'
+            }))
+        });
     } catch (error) {
         console.error('ICT answers listing error:', error);
-        return res.status(500).json({ message: 'Unable to load contract-law questions' });
+        return res.status(500).json({ message: 'Unable to load questions' });
+    }
+});
+
+app.get('/api/ictanswer/subjects', async (req, res) => {
+    const language = req.query.language === undefined
+        ? 'en'
+        : typeof req.query.language === 'string'
+            ? req.query.language.trim().toLowerCase()
+            : '';
+    if (!['en', 'hi'].includes(language)) {
+        return res.status(400).json({ message: 'Language must be en or hi' });
+    }
+
+    try {
+        const languageFilter = language === 'en'
+            ? { $or: [{ language: 'en' }, { language: { $exists: false } }] }
+            : { language };
+        const storedSubjects = await ICTAnswer.distinct('subject', {
+            published: true,
+            ...languageFilter
+        });
+        const subjects = [...new Set([
+            ...questionSubjectSuggestions,
+            ...storedSubjects.filter((subject) => typeof subject === 'string' && subject.trim())
+        ])].sort((a, b) => a.localeCompare(b));
+        return res.json({ language, subjects });
+    } catch (error) {
+        console.error('Question subjects listing error:', error);
+        return res.status(500).json({ message: 'Unable to load question subjects' });
     }
 });
 
 app.get('/api/ictanswer/:slug', async (req, res) => {
+    const language = req.query.language === undefined
+        ? 'en'
+        : typeof req.query.language === 'string'
+            ? req.query.language.trim().toLowerCase()
+            : '';
+    if (!['en', 'hi'].includes(language)) {
+        return res.status(400).json({ message: 'Language must be en or hi' });
+    }
+
     try {
         const answer = await ICTAnswer.findOne({
             slug: req.params.slug,
-            published: true
+            published: true,
+            $or: language === 'en'
+                ? [{ language: 'en' }, { language: { $exists: false } }]
+                : [{ language }]
         }).select('-__v');
         if (!answer) return res.status(404).json({ message: 'Question answer not found' });
         return res.json(answer);
@@ -310,11 +399,11 @@ const blogHtmlOptions = {
     allowedSchemes: ['http', 'https', 'mailto']
 };
 
-function requireBlogAdmin(req, res, next) {
+function requireAdminKey(req, res, next) {
     const configuredKey = process.env.BLOG_ADMIN_KEY;
     const providedKey = req.get('x-admin-key') || '';
     if (!configuredKey) {
-        return res.status(503).json({ message: 'Blog administration is not configured on the server' });
+        return res.status(503).json({ message: 'Admin publishing is not configured on the server' });
     }
     const expected = Buffer.from(configuredKey);
     const provided = Buffer.from(providedKey);
@@ -323,6 +412,77 @@ function requireBlogAdmin(req, res, next) {
     }
     return next();
 }
+
+app.post('/api/admin/ictanswer', requireAdminKey, async (req, res) => {
+    const input = req.body;
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return res.status(400).json({ message: 'Question details are required' });
+    }
+
+    const language = typeof input.language === 'string' ? input.language.trim().toLowerCase() : '';
+    const subject = typeof input.subject === 'string' ? input.subject.trim() : '';
+    const question = typeof input.question === 'string' ? input.question.trim() : '';
+    const summary = typeof input.summary === 'string' ? input.summary.trim() : '';
+    const answer = typeof input.answer === 'string' ? input.answer.trim() : '';
+    if (!['en', 'hi'].includes(language)) {
+        return res.status(400).json({ message: 'Language must be en or hi' });
+    }
+    if (!subject || !question || !answer) {
+        return res.status(400).json({ message: 'Subject, question, and answer are required' });
+    }
+    if (subject.length > 120 || question.length > 300 ||
+        summary.length > 500 || answer.length > 40000) {
+        return res.status(400).json({ message: 'A question field exceeds the allowed length' });
+    }
+    if (input.summary !== undefined && typeof input.summary !== 'string') {
+        return res.status(400).json({ message: 'Summary must be text' });
+    }
+
+    const languageCondition = language === 'en'
+        ? { $or: [{ language: 'en' }, { language: { $exists: false } }] }
+        : { language };
+    const subjectCondition = language === 'en' &&
+        subject === 'Indian Contract Act, 1872'
+        ? { $or: [{ subject }, { subject: { $exists: false } }] }
+        : { subject };
+    try {
+        const latestQuestion = await ICTAnswer.findOne({
+            $and: [languageCondition, subjectCondition]
+        })
+            .sort({ questionNumber: -1 })
+            .select('questionNumber')
+            .lean();
+        const questionNumber = latestQuestion ? latestQuestion.questionNumber + 1 : 1;
+        const slugBase = slugFromTitle(question).replace(/^article-/, 'question-');
+        const slug = `${slugBase}-${language}-${crypto.randomBytes(6).toString('hex')}`;
+        const createdQuestion = await ICTAnswer.create({
+            questionNumber,
+            slug,
+            language,
+            subject,
+            question,
+            summary: summary || question.slice(0, 500),
+            answer,
+            landmarkJudgments: [],
+            published: true
+        });
+        return res.status(201).json({
+            message: 'Question published successfully',
+            question: {
+                questionNumber: createdQuestion.questionNumber,
+                slug: createdQuestion.slug,
+                language: createdQuestion.language,
+                subject: createdQuestion.subject
+            }
+        });
+    } catch (error) {
+        if (error && error.code === 11000) {
+            return res.status(409).json({ message: 'A question was submitted at the same time. Please try again.' });
+        }
+        console.error('Question publishing error:', error);
+        return res.status(500).json({ message: 'Unable to publish question' });
+    }
+});
 
 function getBlogInput(input) {
     const { title, summary, body, author, imageUrl } = input || {};
@@ -463,7 +623,7 @@ app.get('/api/blogs/:slug', async (req, res) => {
     }
 });
 
-app.get('/api/admin/blogs', requireBlogAdmin, async (req, res) => {
+app.get('/api/admin/blogs', requireAdminKey, async (req, res) => {
     try {
         const posts = await BlogPost.find().sort({ updatedAt: -1 })
             .select('title slug summary body author imageUrl tags createdAt updatedAt published');
@@ -482,7 +642,7 @@ app.get('/api/admin/blogs', requireBlogAdmin, async (req, res) => {
     }
 });
 
-app.post('/api/admin/blogs', requireBlogAdmin, parseBlogUpload, async (req, res) => {
+app.post('/api/admin/blogs', requireAdminKey, parseBlogUpload, async (req, res) => {
     const parsed = getBlogInput(req.body);
     if (parsed.error) return res.status(400).json({ message: parsed.error });
     const slug = slugFromTitle(parsed.value.title);
@@ -508,7 +668,7 @@ app.post('/api/admin/blogs', requireBlogAdmin, parseBlogUpload, async (req, res)
     }
 });
 
-app.put('/api/admin/blogs/:id', requireBlogAdmin, parseBlogUpload, async (req, res) => {
+app.put('/api/admin/blogs/:id', requireAdminKey, parseBlogUpload, async (req, res) => {
     const parsed = getBlogInput(req.body);
     if (parsed.error) return res.status(400).json({ message: parsed.error });
     const slug = slugFromTitle(parsed.value.title);
@@ -550,7 +710,7 @@ app.put('/api/admin/blogs/:id', requireBlogAdmin, parseBlogUpload, async (req, r
     }
 });
 
-app.delete('/api/admin/blogs/:id', requireBlogAdmin, async (req, res) => {
+app.delete('/api/admin/blogs/:id', requireAdminKey, async (req, res) => {
     try {
         const post = await BlogPost.findByIdAndDelete(req.params.id);
         if (!post) return res.status(404).json({ message: 'Blog post not found' });
