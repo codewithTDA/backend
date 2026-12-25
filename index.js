@@ -230,7 +230,7 @@ app.get('/api/ictanswer', async (req, res) => {
             published: true,
             $and: conditions
         })
-            .sort({ questionNumber: 1 })
+            .sort({ createdAt: -1, questionNumber: -1 })
             .select('questionNumber slug question summary language subject')
             .lean();
         return res.json({
@@ -413,31 +413,38 @@ function requireAdminKey(req, res, next) {
     return next();
 }
 
-app.post('/api/admin/ictanswer', requireAdminKey, async (req, res) => {
-    const input = req.body;
-    if (!input || typeof input !== 'object' || Array.isArray(input)) {
-        return res.status(400).json({ message: 'Question details are required' });
-    }
-
+function getQuestionInput(input) {
     const language = typeof input.language === 'string' ? input.language.trim().toLowerCase() : '';
     const subject = typeof input.subject === 'string' ? input.subject.trim() : '';
     const question = typeof input.question === 'string' ? input.question.trim() : '';
     const summary = typeof input.summary === 'string' ? input.summary.trim() : '';
     const answer = typeof input.answer === 'string' ? input.answer.trim() : '';
     if (!['en', 'hi'].includes(language)) {
-        return res.status(400).json({ message: 'Language must be en or hi' });
+        return { error: 'Language must be en or hi' };
     }
     if (!subject || !question || !answer) {
-        return res.status(400).json({ message: 'Subject, question, and answer are required' });
+        return { error: 'Subject, question, and answer are required' };
     }
     if (subject.length > 120 || question.length > 300 ||
         summary.length > 500 || answer.length > 40000) {
-        return res.status(400).json({ message: 'A question field exceeds the allowed length' });
+        return { error: 'A question field exceeds the allowed length' };
     }
     if (input.summary !== undefined && typeof input.summary !== 'string') {
-        return res.status(400).json({ message: 'Summary must be text' });
+        return { error: 'Summary must be text' };
     }
 
+    return {
+        value: {
+            language,
+            subject,
+            question,
+            summary: summary || question.slice(0, 500),
+            answer
+        }
+    };
+}
+
+function getQuestionScope(language, subject) {
     const languageCondition = language === 'en'
         ? { $or: [{ language: 'en' }, { language: { $exists: false } }] }
         : { language };
@@ -445,35 +452,47 @@ app.post('/api/admin/ictanswer', requireAdminKey, async (req, res) => {
         subject === 'Indian Contract Act, 1872'
         ? { $or: [{ subject }, { subject: { $exists: false } }] }
         : { subject };
+    return { $and: [languageCondition, subjectCondition] };
+}
+
+async function getNextQuestionNumber(language, subject) {
+    const latestQuestion = await ICTAnswer.findOne(getQuestionScope(language, subject))
+        .sort({ questionNumber: -1 })
+        .select('questionNumber')
+        .lean();
+    return latestQuestion ? latestQuestion.questionNumber + 1 : 1;
+}
+
+function publicQuestionDetails(question) {
+    return {
+        questionNumber: question.questionNumber,
+        slug: question.slug,
+        language: question.language,
+        subject: question.subject
+    };
+}
+
+app.post('/api/admin/ictanswer', requireAdminKey, async (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        return res.status(400).json({ message: 'Question details are required' });
+    }
+    const parsed = getQuestionInput(req.body);
+    if (parsed.error) return res.status(400).json({ message: parsed.error });
+
     try {
-        const latestQuestion = await ICTAnswer.findOne({
-            $and: [languageCondition, subjectCondition]
-        })
-            .sort({ questionNumber: -1 })
-            .select('questionNumber')
-            .lean();
-        const questionNumber = latestQuestion ? latestQuestion.questionNumber + 1 : 1;
-        const slugBase = slugFromTitle(question).replace(/^article-/, 'question-');
-        const slug = `${slugBase}-${language}-${crypto.randomBytes(6).toString('hex')}`;
+        const questionNumber = await getNextQuestionNumber(parsed.value.language, parsed.value.subject);
+        const slugBase = slugFromTitle(parsed.value.question).replace(/^article-/, 'question-');
+        const slug = `${slugBase}-${parsed.value.language}-${crypto.randomBytes(6).toString('hex')}`;
         const createdQuestion = await ICTAnswer.create({
+            ...parsed.value,
             questionNumber,
             slug,
-            language,
-            subject,
-            question,
-            summary: summary || question.slice(0, 500),
-            answer,
             landmarkJudgments: [],
             published: true
         });
         return res.status(201).json({
             message: 'Question published successfully',
-            question: {
-                questionNumber: createdQuestion.questionNumber,
-                slug: createdQuestion.slug,
-                language: createdQuestion.language,
-                subject: createdQuestion.subject
-            }
+            question: publicQuestionDetails(createdQuestion)
         });
     } catch (error) {
         if (error && error.code === 11000) {
@@ -481,6 +500,45 @@ app.post('/api/admin/ictanswer', requireAdminKey, async (req, res) => {
         }
         console.error('Question publishing error:', error);
         return res.status(500).json({ message: 'Unable to publish question' });
+    }
+});
+
+app.put('/api/admin/ictanswer/:slug', requireAdminKey, async (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        return res.status(400).json({ message: 'Question details are required' });
+    }
+    const parsed = getQuestionInput(req.body);
+    if (parsed.error) return res.status(400).json({ message: parsed.error });
+    const languageCondition = parsed.value.language === 'en'
+        ? [{ language: 'en' }, { language: { $exists: false } }]
+        : [{ language: parsed.value.language }];
+
+    try {
+        const existingQuestion = await ICTAnswer.findOne({
+            slug: req.params.slug,
+            published: true,
+            $or: languageCondition
+        });
+        if (!existingQuestion) {
+            return res.status(404).json({ message: 'Question not found' });
+        }
+
+        const existingSubject = existingQuestion.subject || 'Indian Contract Act, 1872';
+        const questionNumber = parsed.value.subject === existingSubject
+            ? existingQuestion.questionNumber
+            : await getNextQuestionNumber(parsed.value.language, parsed.value.subject);
+        Object.assign(existingQuestion, parsed.value, { questionNumber });
+        await existingQuestion.save();
+        return res.json({
+            message: 'Question updated successfully',
+            question: publicQuestionDetails(existingQuestion)
+        });
+    } catch (error) {
+        if (error && error.code === 11000) {
+            return res.status(409).json({ message: 'A question was updated at the same time. Please try again.' });
+        }
+        console.error('Question update error:', error);
+        return res.status(500).json({ message: 'Unable to update question' });
     }
 });
 
