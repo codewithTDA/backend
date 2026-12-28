@@ -29,6 +29,7 @@ const backendPublicUrl = (
 const blogImageDirectory = path.join(__dirname, 'uploads', 'blog-images');
 const blogPdfDirectory = path.join(__dirname, 'uploads', 'blog-pdfs');
 const questionPdfDirectory = path.join(__dirname, 'uploads', 'question-pdfs');
+const pdfJsBuildDirectory = path.join(__dirname, 'node_modules', 'pdfjs-dist', 'build');
 const blogUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 15 * 1024 * 1024 }
@@ -64,6 +65,24 @@ app.use(cors({
     },
     credentials: true
 }));
+app.get('/vendor/pdfjs/:asset', (req, res) => {
+    if (!['pdf.mjs', 'pdf.worker.mjs'].includes(req.params.asset)) {
+        return res.sendStatus(404);
+    }
+
+    res.set({
+        'Cache-Control': 'public, max-age=604800, immutable',
+        'X-Content-Type-Options': 'nosniff'
+    });
+    return res.type('application/javascript').sendFile(
+        path.join(pdfJsBuildDirectory, req.params.asset),
+        (error) => {
+            if (!error) return;
+            console.error('PDF.js asset error:', error);
+            if (!res.headersSent) res.status(500).end('Unable to load PDF viewer');
+        }
+    );
+});
 app.use('/uploads/blog-images', express.static(blogImageDirectory, {
     maxAge: '7d',
     setHeaders(response) {
@@ -71,19 +90,21 @@ app.use('/uploads/blog-images', express.static(blogImageDirectory, {
     }
 }));
 app.use('/uploads/blog-pdfs', express.static(blogPdfDirectory, {
-    maxAge: '7d',
     setHeaders(response) {
         response.setHeader('Content-Disposition', 'inline');
+        response.setHeader('Cache-Control', 'no-store');
         response.setHeader('X-Content-Type-Options', 'nosniff');
     }
 }));
 app.use('/uploads/question-pdfs', express.static(questionPdfDirectory, {
-    maxAge: '7d',
     setHeaders(response) {
         response.setHeader('Content-Disposition', 'inline');
+        response.setHeader('Cache-Control', 'no-store');
         response.setHeader('X-Content-Type-Options', 'nosniff');
     }
 }));
+app.get('/uploads/blog-pdfs/:filename', serveGridFsPdf('blogPdfs'));
+app.get('/uploads/question-pdfs/:filename', serveGridFsPdf('questionPdfs'));
 
 mongoose.connect(process.env.MONGO_URI)
     .then(() => console.log('MongoDB Connected Successfully'))
@@ -379,14 +400,58 @@ function parseQuestionPdfUpload(req, res, next) {
 
 function isStoredQuestionPdf(pdfUrl) {
     return typeof pdfUrl === 'string' &&
-        /^\/uploads\/question-pdfs\/[a-f0-9]{32}\.pdf$/.test(pdfUrl);
+        /^\/uploads\/question-pdfs\/(?:[a-f0-9]{24}|[a-f0-9]{32})\.pdf$/.test(pdfUrl);
 }
 
 function toPublicQuestionPdfUrl(pdfUrl) {
     return isStoredQuestionPdf(pdfUrl) ? `${backendPublicUrl}${pdfUrl}` : '';
 }
 
-async function saveQuestionPdf(file) {
+const pdfBuckets = new Map();
+
+async function getPdfBucket(bucketName) {
+    if (mongoose.connection.readyState !== 1) {
+        await mongoose.connection.asPromise();
+    }
+    if (!pdfBuckets.has(bucketName)) {
+        pdfBuckets.set(bucketName, new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName }));
+    }
+    return pdfBuckets.get(bucketName);
+}
+
+function serveGridFsPdf(bucketName) {
+    return async (req, res) => {
+        const match = /^([a-f0-9]{24})\.pdf$/i.exec(req.params.filename);
+        if (!match) return res.sendStatus(404);
+
+        try {
+            const fileId = new mongoose.mongo.ObjectId(match[1]);
+            const bucket = await getPdfBucket(bucketName);
+            const [file] = await bucket.find({ _id: fileId }).limit(1).toArray();
+            if (!file) return res.sendStatus(404);
+
+            res.set({
+                'Content-Type': 'application/pdf',
+                'Content-Disposition': 'inline',
+                'Content-Length': file.length,
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff'
+            });
+            const download = bucket.openDownloadStream(fileId);
+            download.on('error', (error) => {
+                console.error('GridFS PDF streaming error:', error);
+                if (res.headersSent) res.destroy(error);
+                else res.status(500).end('Unable to load PDF');
+            });
+            download.pipe(res);
+        } catch (error) {
+            console.error('GridFS PDF lookup error:', error);
+            return res.status(500).json({ message: 'Unable to load PDF' });
+        }
+    };
+}
+
+async function savePdfToGridFs(bucketName, file, fallbackName, urlPrefix) {
     const header = file.buffer.subarray(0, 1024);
     if (!header.includes(Buffer.from('%PDF-')) ||
         !['application/pdf', 'application/octet-stream'].includes(file.mimetype)) {
@@ -397,21 +462,59 @@ async function saveQuestionPdf(file) {
 
     const originalName = path.basename(file.originalname.replace(/\\/g, '/'))
         .replace(/[\u0000-\u001f\u007f]/g, '')
-        .slice(0, 255) || 'answer.pdf';
-    await fs.promises.mkdir(questionPdfDirectory, { recursive: true });
-    const filename = `${crypto.randomBytes(16).toString('hex')}.pdf`;
-    await fs.promises.writeFile(path.join(questionPdfDirectory, filename), file.buffer, { flag: 'wx' });
+        .slice(0, 255) || fallbackName;
+    const fileId = new mongoose.mongo.ObjectId();
+    const bucket = await getPdfBucket(bucketName);
+    const upload = bucket.openUploadStreamWithId(fileId, `${fileId.toHexString()}.pdf`, {
+        contentType: 'application/pdf',
+        metadata: { originalName }
+    });
+    try {
+        await new Promise((resolve, reject) => {
+            upload.once('error', reject);
+            upload.once('finish', resolve);
+            upload.end(file.buffer);
+        });
+    } catch (error) {
+        try {
+            await upload.abort();
+        } catch (abortError) {
+            console.error('Unable to abort incomplete GridFS PDF upload:', abortError);
+        }
+        throw error;
+    }
     return {
-        url: `/uploads/question-pdfs/${filename}`,
+        url: `/uploads/${urlPrefix}/${fileId.toHexString()}.pdf`,
         name: originalName
     };
+}
+
+async function removeStoredPdf(bucketName, directory, pdfUrl) {
+    const filename = path.basename(pdfUrl);
+    const fileIdHex = filename.slice(0, -4);
+    if (!/^[a-f0-9]{24}$/i.test(fileIdHex)) {
+        await fs.promises.unlink(path.join(directory, filename));
+        return;
+    }
+    const fileId = new mongoose.mongo.ObjectId(fileIdHex);
+    const bucket = await getPdfBucket(bucketName);
+    const [file] = await bucket.find({ _id: fileId }).limit(1).toArray();
+    if (file) {
+        await bucket.delete(fileId);
+        return;
+    }
+    await fs.promises.unlink(path.join(directory, filename));
+}
+
+async function saveQuestionPdf(file) {
+    return savePdfToGridFs('questionPdfs', file, 'answer.pdf', 'question-pdfs');
 }
 
 async function cleanupQuestionPdfIfUnused(pdfUrl) {
     if (!isStoredQuestionPdf(pdfUrl)) return '';
     try {
         if (await ICTAnswer.countDocuments({ answerPdfUrl: pdfUrl })) return '';
-        await fs.promises.unlink(path.join(questionPdfDirectory, path.basename(pdfUrl)));
+        await removeStoredPdf('questionPdfs', questionPdfDirectory, pdfUrl);
         return '';
     } catch (error) {
         if (error.code === 'ENOENT') return '';
@@ -423,7 +526,7 @@ async function cleanupQuestionPdfIfUnused(pdfUrl) {
 async function removeNewQuestionPdf(pdfUrl) {
     if (!isStoredQuestionPdf(pdfUrl)) return;
     try {
-        await fs.promises.unlink(path.join(questionPdfDirectory, path.basename(pdfUrl)));
+        await removeStoredPdf('questionPdfs', questionPdfDirectory, pdfUrl);
     } catch (error) {
         if (error.code !== 'ENOENT') console.error('Unable to remove an unclaimed question PDF:', error);
     }
@@ -436,7 +539,7 @@ function isStoredBlogImage(imageUrl) {
 
 function isStoredBlogPdf(pdfUrl) {
     return typeof pdfUrl === 'string' &&
-        /^\/uploads\/blog-pdfs\/[a-f0-9]{32}\.pdf$/.test(pdfUrl);
+        /^\/uploads\/blog-pdfs\/(?:[a-f0-9]{24}|[a-f0-9]{32})\.pdf$/.test(pdfUrl);
 }
 
 function toPublicBlogPdfUrl(pdfUrl) {
@@ -482,24 +585,7 @@ async function saveBlogImage(file) {
 }
 
 async function saveBlogPdf(file) {
-    const header = file.buffer.subarray(0, 1024);
-    if (!header.includes(Buffer.from('%PDF-')) ||
-        !['application/pdf', 'application/octet-stream'].includes(file.mimetype)) {
-        const error = new Error('Choose a valid PDF file');
-        error.statusCode = 400;
-        throw error;
-    }
-
-    const originalName = path.basename(file.originalname.replace(/\\/g, '/'))
-        .replace(/[\u0000-\u001f\u007f]/g, '')
-        .slice(0, 255) || 'article.pdf';
-    await fs.promises.mkdir(blogPdfDirectory, { recursive: true });
-    const filename = `${crypto.randomBytes(16).toString('hex')}.pdf`;
-    await fs.promises.writeFile(path.join(blogPdfDirectory, filename), file.buffer, { flag: 'wx' });
-    return {
-        url: `/uploads/blog-pdfs/${filename}`,
-        name: originalName
-    };
+    return savePdfToGridFs('blogPdfs', file, 'article.pdf', 'blog-pdfs');
 }
 
 async function cleanupBlogImageIfUnused(imageUrl) {
@@ -519,7 +605,7 @@ async function cleanupBlogPdfIfUnused(pdfUrl) {
     if (!isStoredBlogPdf(pdfUrl)) return '';
     try {
         if (await BlogPost.countDocuments({ articlePdfUrl: pdfUrl })) return '';
-        await fs.promises.unlink(path.join(blogPdfDirectory, path.basename(pdfUrl)));
+        await removeStoredPdf('blogPdfs', blogPdfDirectory, pdfUrl);
         return '';
     } catch (error) {
         if (error.code === 'ENOENT') return '';
@@ -540,7 +626,7 @@ async function removeNewBlogImage(imageUrl) {
 async function removeNewBlogPdf(pdfUrl) {
     if (!isStoredBlogPdf(pdfUrl)) return;
     try {
-        await fs.promises.unlink(path.join(blogPdfDirectory, path.basename(pdfUrl)));
+        await removeStoredPdf('blogPdfs', blogPdfDirectory, pdfUrl);
     } catch (error) {
         if (error.code !== 'ENOENT') console.error('Unable to remove an unclaimed blog PDF:', error);
     }
