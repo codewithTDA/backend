@@ -44,6 +44,17 @@ const ictAnswerSchema = new mongoose.Schema({
     trim: true,
     maxlength: 40000
   },
+  answerPdfUrl: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  answerPdfName: {
+    type: String,
+    trim: true,
+    maxlength: 255,
+    default: ''
+  },
   landmarkJudgments: [{
     name: { type: String, required: true, trim: true },
     citation: { type: String, trim: true, default: '' },

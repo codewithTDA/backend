@@ -27,10 +27,19 @@ const backendPublicUrl = (
     (isHosted ? 'https://backend-c1r9.onrender.com' : `http://localhost:${PORT}`)
 ).replace(/\/+$/, '');
 const blogImageDirectory = path.join(__dirname, 'uploads', 'blog-images');
-const blogImageUpload = multer({
+const blogPdfDirectory = path.join(__dirname, 'uploads', 'blog-pdfs');
+const questionPdfDirectory = path.join(__dirname, 'uploads', 'question-pdfs');
+const blogUpload = multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: 5 * 1024 * 1024, files: 1 }
-}).single('image');
+    limits: { fileSize: 15 * 1024 * 1024 }
+}).fields([
+    { name: 'image', maxCount: 1 },
+    { name: 'articlePdf', maxCount: 1 }
+]);
+const questionPdfUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 15 * 1024 * 1024, files: 1 }
+}).single('answerPdf');
 
 const contactFormDataSchema = new mongoose.Schema({}, {
     strict: false,
@@ -58,6 +67,20 @@ app.use(cors({
 app.use('/uploads/blog-images', express.static(blogImageDirectory, {
     maxAge: '7d',
     setHeaders(response) {
+        response.setHeader('X-Content-Type-Options', 'nosniff');
+    }
+}));
+app.use('/uploads/blog-pdfs', express.static(blogPdfDirectory, {
+    maxAge: '7d',
+    setHeaders(response) {
+        response.setHeader('Content-Disposition', 'inline');
+        response.setHeader('X-Content-Type-Options', 'nosniff');
+    }
+}));
+app.use('/uploads/question-pdfs', express.static(questionPdfDirectory, {
+    maxAge: '7d',
+    setHeaders(response) {
+        response.setHeader('Content-Disposition', 'inline');
         response.setHeader('X-Content-Type-Options', 'nosniff');
     }
 }));
@@ -297,7 +320,8 @@ app.get('/api/ictanswer/:slug', async (req, res) => {
         if (!answer) return res.status(404).json({ message: 'Question answer not found' });
         return res.json({
             ...answer.toObject(),
-            answer: sanitizeHtml(answer.answer, blogHtmlOptions)
+            answer: sanitizeHtml(answer.answer, blogHtmlOptions),
+            answerPdfUrl: toPublicQuestionPdfUrl(answer.answerPdfUrl)
         });
     } catch (error) {
         console.error('ICT answer lookup error:', error);
@@ -327,13 +351,82 @@ function toBlogSummary(post, frontendUrl) {
 }
 
 function parseBlogUpload(req, res, next) {
-    blogImageUpload(req, res, (error) => {
+    blogUpload(req, res, (error) => {
+        if (!error) {
+            req.blogImageFile = req.files && req.files.image ? req.files.image[0] : null;
+            req.blogPdfFile = req.files && req.files.articlePdf ? req.files.articlePdf[0] : null;
+            return next();
+        }
+        if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+            const message = error.field === 'image'
+                ? 'Cover image must be 5 MB or smaller'
+                : 'Article PDF must be 15 MB or smaller';
+            return res.status(413).json({ message });
+        }
+        return res.status(400).json({ message: error.message || 'Unable to receive article files' });
+    });
+}
+
+function parseQuestionPdfUpload(req, res, next) {
+    questionPdfUpload(req, res, (error) => {
         if (!error) return next();
         if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
-            return res.status(413).json({ message: 'Cover image must be 5 MB or smaller' });
+            return res.status(413).json({ message: 'Answer PDF must be 15 MB or smaller' });
         }
-        return res.status(400).json({ message: error.message || 'Unable to receive the cover image' });
+        return res.status(400).json({ message: error.message || 'Unable to receive the answer PDF' });
     });
+}
+
+function isStoredQuestionPdf(pdfUrl) {
+    return typeof pdfUrl === 'string' &&
+        /^\/uploads\/question-pdfs\/[a-f0-9]{32}\.pdf$/.test(pdfUrl);
+}
+
+function toPublicQuestionPdfUrl(pdfUrl) {
+    return isStoredQuestionPdf(pdfUrl) ? `${backendPublicUrl}${pdfUrl}` : '';
+}
+
+async function saveQuestionPdf(file) {
+    const header = file.buffer.subarray(0, 1024);
+    if (!header.includes(Buffer.from('%PDF-')) ||
+        !['application/pdf', 'application/octet-stream'].includes(file.mimetype)) {
+        const error = new Error('Choose a valid PDF file');
+        error.statusCode = 400;
+        throw error;
+    }
+
+    const originalName = path.basename(file.originalname.replace(/\\/g, '/'))
+        .replace(/[\u0000-\u001f\u007f]/g, '')
+        .slice(0, 255) || 'answer.pdf';
+    await fs.promises.mkdir(questionPdfDirectory, { recursive: true });
+    const filename = `${crypto.randomBytes(16).toString('hex')}.pdf`;
+    await fs.promises.writeFile(path.join(questionPdfDirectory, filename), file.buffer, { flag: 'wx' });
+    return {
+        url: `/uploads/question-pdfs/${filename}`,
+        name: originalName
+    };
+}
+
+async function cleanupQuestionPdfIfUnused(pdfUrl) {
+    if (!isStoredQuestionPdf(pdfUrl)) return '';
+    try {
+        if (await ICTAnswer.countDocuments({ answerPdfUrl: pdfUrl })) return '';
+        await fs.promises.unlink(path.join(questionPdfDirectory, path.basename(pdfUrl)));
+        return '';
+    } catch (error) {
+        if (error.code === 'ENOENT') return '';
+        console.error('Question PDF cleanup error:', error);
+        return ' The old PDF file could not be removed from the server.';
+    }
+}
+
+async function removeNewQuestionPdf(pdfUrl) {
+    if (!isStoredQuestionPdf(pdfUrl)) return;
+    try {
+        await fs.promises.unlink(path.join(questionPdfDirectory, path.basename(pdfUrl)));
+    } catch (error) {
+        if (error.code !== 'ENOENT') console.error('Unable to remove an unclaimed question PDF:', error);
+    }
 }
 
 function isStoredBlogImage(imageUrl) {
@@ -341,8 +434,22 @@ function isStoredBlogImage(imageUrl) {
         /^\/uploads\/blog-images\/[a-f0-9]{32}\.(?:jpg|png|webp)$/.test(imageUrl);
 }
 
+function isStoredBlogPdf(pdfUrl) {
+    return typeof pdfUrl === 'string' &&
+        /^\/uploads\/blog-pdfs\/[a-f0-9]{32}\.pdf$/.test(pdfUrl);
+}
+
+function toPublicBlogPdfUrl(pdfUrl) {
+    return isStoredBlogPdf(pdfUrl) ? `${backendPublicUrl}${pdfUrl}` : '';
+}
+
 async function saveBlogImage(file) {
     const buffer = file.buffer;
+    if (buffer.length > 5 * 1024 * 1024) {
+        const error = new Error('Cover image must be 5 MB or smaller');
+        error.statusCode = 413;
+        throw error;
+    }
     let extension;
     let expectedMimeType;
     if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
@@ -374,6 +481,27 @@ async function saveBlogImage(file) {
     return `/uploads/blog-images/${filename}`;
 }
 
+async function saveBlogPdf(file) {
+    const header = file.buffer.subarray(0, 1024);
+    if (!header.includes(Buffer.from('%PDF-')) ||
+        !['application/pdf', 'application/octet-stream'].includes(file.mimetype)) {
+        const error = new Error('Choose a valid PDF file');
+        error.statusCode = 400;
+        throw error;
+    }
+
+    const originalName = path.basename(file.originalname.replace(/\\/g, '/'))
+        .replace(/[\u0000-\u001f\u007f]/g, '')
+        .slice(0, 255) || 'article.pdf';
+    await fs.promises.mkdir(blogPdfDirectory, { recursive: true });
+    const filename = `${crypto.randomBytes(16).toString('hex')}.pdf`;
+    await fs.promises.writeFile(path.join(blogPdfDirectory, filename), file.buffer, { flag: 'wx' });
+    return {
+        url: `/uploads/blog-pdfs/${filename}`,
+        name: originalName
+    };
+}
+
 async function cleanupBlogImageIfUnused(imageUrl) {
     if (!isStoredBlogImage(imageUrl)) return '';
     try {
@@ -387,12 +515,34 @@ async function cleanupBlogImageIfUnused(imageUrl) {
     }
 }
 
+async function cleanupBlogPdfIfUnused(pdfUrl) {
+    if (!isStoredBlogPdf(pdfUrl)) return '';
+    try {
+        if (await BlogPost.countDocuments({ articlePdfUrl: pdfUrl })) return '';
+        await fs.promises.unlink(path.join(blogPdfDirectory, path.basename(pdfUrl)));
+        return '';
+    } catch (error) {
+        if (error.code === 'ENOENT') return '';
+        console.error('Blog PDF cleanup error:', error);
+        return ' The old PDF file could not be removed from the server.';
+    }
+}
+
 async function removeNewBlogImage(imageUrl) {
     if (!isStoredBlogImage(imageUrl)) return;
     try {
         await fs.promises.unlink(path.join(blogImageDirectory, path.basename(imageUrl)));
     } catch (error) {
         if (error.code !== 'ENOENT') console.error('Unable to remove an unclaimed blog image:', error);
+    }
+}
+
+async function removeNewBlogPdf(pdfUrl) {
+    if (!isStoredBlogPdf(pdfUrl)) return;
+    try {
+        await fs.promises.unlink(path.join(blogPdfDirectory, path.basename(pdfUrl)));
+    } catch (error) {
+        if (error.code !== 'ENOENT') console.error('Unable to remove an unclaimed blog PDF:', error);
     }
 }
 
@@ -474,23 +624,30 @@ function publicQuestionDetails(question) {
         questionNumber: question.questionNumber,
         slug: question.slug,
         language: question.language,
-        subject: question.subject
+        subject: question.subject,
+        answerPdfUrl: toPublicQuestionPdfUrl(question.answerPdfUrl),
+        answerPdfName: question.answerPdfName || ''
     };
 }
 
-app.post('/api/admin/ictanswer', requireAdminKey, async (req, res) => {
+app.post('/api/admin/ictanswer', requireAdminKey, parseQuestionPdfUpload, async (req, res) => {
     if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
         return res.status(400).json({ message: 'Question details are required' });
     }
     const parsed = getQuestionInput(req.body);
     if (parsed.error) return res.status(400).json({ message: parsed.error });
 
+    let uploadedPdfUrl = '';
     try {
         const questionNumber = await getNextQuestionNumber(parsed.value.language, parsed.value.subject);
         const slugBase = slugFromTitle(parsed.value.question).replace(/^article-/, 'question-');
         const slug = `${slugBase}-${parsed.value.language}-${crypto.randomBytes(6).toString('hex')}`;
+        const uploadedPdf = req.file ? await saveQuestionPdf(req.file) : null;
+        uploadedPdfUrl = uploadedPdf ? uploadedPdf.url : '';
         const createdQuestion = await ICTAnswer.create({
             ...parsed.value,
+            answerPdfUrl: uploadedPdfUrl,
+            answerPdfName: uploadedPdf ? uploadedPdf.name : '',
             questionNumber,
             slug,
             landmarkJudgments: [],
@@ -501,15 +658,18 @@ app.post('/api/admin/ictanswer', requireAdminKey, async (req, res) => {
             question: publicQuestionDetails(createdQuestion)
         });
     } catch (error) {
+        await removeNewQuestionPdf(uploadedPdfUrl);
         if (error && error.code === 11000) {
             return res.status(409).json({ message: 'A question was submitted at the same time. Please try again.' });
         }
         console.error('Question publishing error:', error);
-        return res.status(500).json({ message: 'Unable to publish question' });
+        return res.status(error.statusCode || 500).json({
+            message: error.message || 'Unable to publish question'
+        });
     }
 });
 
-app.put('/api/admin/ictanswer/:slug', requireAdminKey, async (req, res) => {
+app.put('/api/admin/ictanswer/:slug', requireAdminKey, parseQuestionPdfUpload, async (req, res) => {
     if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
         return res.status(400).json({ message: 'Question details are required' });
     }
@@ -519,6 +679,7 @@ app.put('/api/admin/ictanswer/:slug', requireAdminKey, async (req, res) => {
         ? [{ language: 'en' }, { language: { $exists: false } }]
         : [{ language: parsed.value.language }];
 
+    let uploadedPdfUrl = '';
     try {
         const existingQuestion = await ICTAnswer.findOne({
             slug: req.params.slug,
@@ -533,18 +694,32 @@ app.put('/api/admin/ictanswer/:slug', requireAdminKey, async (req, res) => {
         const questionNumber = parsed.value.subject === existingSubject
             ? existingQuestion.questionNumber
             : await getNextQuestionNumber(parsed.value.language, parsed.value.subject);
-        Object.assign(existingQuestion, parsed.value, { questionNumber });
+        const previousPdfUrl = existingQuestion.answerPdfUrl;
+        const uploadedPdf = req.file ? await saveQuestionPdf(req.file) : null;
+        uploadedPdfUrl = uploadedPdf ? uploadedPdf.url : '';
+        const removePdf = req.body.removeAnswerPdf === 'true' || req.body.removeAnswerPdf === 'on';
+        Object.assign(existingQuestion, parsed.value, {
+            questionNumber,
+            answerPdfUrl: uploadedPdf ? uploadedPdf.url : removePdf ? '' : previousPdfUrl || '',
+            answerPdfName: uploadedPdf ? uploadedPdf.name : removePdf ? '' : existingQuestion.answerPdfName || ''
+        });
         await existingQuestion.save();
+        if (previousPdfUrl && previousPdfUrl !== existingQuestion.answerPdfUrl) {
+            await cleanupQuestionPdfIfUnused(previousPdfUrl);
+        }
         return res.json({
             message: 'Question updated successfully',
             question: publicQuestionDetails(existingQuestion)
         });
     } catch (error) {
+        await removeNewQuestionPdf(uploadedPdfUrl);
         if (error && error.code === 11000) {
             return res.status(409).json({ message: 'A question was updated at the same time. Please try again.' });
         }
         console.error('Question update error:', error);
-        return res.status(500).json({ message: 'Unable to update question' });
+        return res.status(error.statusCode || 500).json({
+            message: error.message || 'Unable to update question'
+        });
     }
 });
 
@@ -679,6 +854,8 @@ app.get('/api/blogs/:slug', async (req, res) => {
         return res.json({
             ...toBlogSummary(post, frontendUrl),
             body: sanitizeHtml(post.body, blogHtmlOptions),
+            articlePdfUrl: toPublicBlogPdfUrl(post.articlePdfUrl),
+            articlePdfName: post.articlePdfName || '',
             updatedAt: post.updatedAt
         });
     } catch (error) {
@@ -694,7 +871,8 @@ app.delete('/api/admin/ictanswer/:slug', requireAdminKey, async (req, res) => {
             published: true
         });
         if (!question) return res.status(404).json({ message: 'Question not found' });
-        return res.json({ message: 'Question deleted successfully' });
+        const warning = await cleanupQuestionPdfIfUnused(question.answerPdfUrl);
+        return res.json({ message: `Question deleted successfully${warning}` });
     } catch (error) {
         console.error('Question deletion error:', error);
         return res.status(500).json({ message: 'Unable to delete question' });
@@ -704,11 +882,13 @@ app.delete('/api/admin/ictanswer/:slug', requireAdminKey, async (req, res) => {
 app.get('/api/admin/blogs', requireAdminKey, async (req, res) => {
     try {
         const posts = await BlogPost.find().sort({ updatedAt: -1 })
-            .select('title slug summary body author imageUrl tags createdAt updatedAt published');
+            .select('title slug summary body author imageUrl articlePdfUrl articlePdfName tags createdAt updatedAt published');
         return res.json({
             results: posts.map((post) => ({
                 ...toBlogSummary(post, frontendUrl),
                 storedImageUrl: post.imageUrl,
+                articlePdfUrl: toPublicBlogPdfUrl(post.articlePdfUrl),
+                articlePdfName: post.articlePdfName || '',
                 body: sanitizeHtml(post.body, blogHtmlOptions),
                 updatedAt: post.updatedAt,
                 published: post.published
@@ -725,10 +905,20 @@ app.post('/api/admin/blogs', requireAdminKey, parseBlogUpload, async (req, res) 
     if (parsed.error) return res.status(400).json({ message: parsed.error });
     const slug = slugFromTitle(parsed.value.title);
     let uploadedImageUrl = '';
+    let uploadedPdfUrl = '';
     try {
-        if (req.file) {
-            uploadedImageUrl = await saveBlogImage(req.file);
+        if (req.blogImageFile) {
+            uploadedImageUrl = await saveBlogImage(req.blogImageFile);
             parsed.value.imageUrl = uploadedImageUrl;
+        }
+        if (req.blogPdfFile) {
+            const uploadedPdf = await saveBlogPdf(req.blogPdfFile);
+            uploadedPdfUrl = uploadedPdf.url;
+            parsed.value.articlePdfUrl = uploadedPdf.url;
+            parsed.value.articlePdfName = uploadedPdf.name;
+        } else {
+            parsed.value.articlePdfUrl = '';
+            parsed.value.articlePdfName = '';
         }
         const post = await BlogPost.create({ ...parsed.value, slug });
         return res.status(201).json({
@@ -737,6 +927,7 @@ app.post('/api/admin/blogs', requireAdminKey, parseBlogUpload, async (req, res) 
         });
     } catch (error) {
         if (uploadedImageUrl) await removeNewBlogImage(uploadedImageUrl);
+        if (uploadedPdfUrl) await removeNewBlogPdf(uploadedPdfUrl);
         if (error.statusCode) return res.status(error.statusCode).json({ message: error.message });
         if (error && error.code === 11000) {
             return res.status(409).json({ message: 'A blog with this title already exists; choose a different title' });
@@ -751,12 +942,27 @@ app.put('/api/admin/blogs/:id', requireAdminKey, parseBlogUpload, async (req, re
     if (parsed.error) return res.status(400).json({ message: parsed.error });
     const slug = slugFromTitle(parsed.value.title);
     let uploadedImageUrl = '';
+    let uploadedPdfUrl = '';
     try {
         const previousPost = await BlogPost.findById(req.params.id);
         if (!previousPost) return res.status(404).json({ message: 'Blog post not found' });
-        if (req.file) {
-            uploadedImageUrl = await saveBlogImage(req.file);
+        if (req.blogImageFile) {
+            uploadedImageUrl = await saveBlogImage(req.blogImageFile);
             parsed.value.imageUrl = uploadedImageUrl;
+        }
+        const previousPdfUrl = previousPost.articlePdfUrl || '';
+        const removePdf = req.body.removeArticlePdf === 'true' || req.body.removeArticlePdf === 'on';
+        if (req.blogPdfFile) {
+            const uploadedPdf = await saveBlogPdf(req.blogPdfFile);
+            uploadedPdfUrl = uploadedPdf.url;
+            parsed.value.articlePdfUrl = uploadedPdf.url;
+            parsed.value.articlePdfName = uploadedPdf.name;
+        } else if (removePdf) {
+            parsed.value.articlePdfUrl = '';
+            parsed.value.articlePdfName = '';
+        } else {
+            parsed.value.articlePdfUrl = previousPdfUrl;
+            parsed.value.articlePdfName = previousPost.articlePdfName || '';
         }
         const post = await BlogPost.findByIdAndUpdate(
             req.params.id,
@@ -765,17 +971,22 @@ app.put('/api/admin/blogs/:id', requireAdminKey, parseBlogUpload, async (req, re
         );
         if (!post) {
             if (uploadedImageUrl) await removeNewBlogImage(uploadedImageUrl);
+            if (uploadedPdfUrl) await removeNewBlogPdf(uploadedPdfUrl);
             return res.status(404).json({ message: 'Blog post not found' });
         }
-        const cleanupMessage = previousPost.imageUrl !== post.imageUrl
+        const imageCleanupMessage = previousPost.imageUrl !== post.imageUrl
             ? await cleanupBlogImageIfUnused(previousPost.imageUrl)
             : '';
+        const pdfCleanupMessage = previousPdfUrl !== post.articlePdfUrl
+            ? await cleanupBlogPdfIfUnused(previousPdfUrl)
+            : '';
         return res.json({
-            message: `Blog updated successfully.${cleanupMessage}`,
+            message: `Blog updated successfully.${imageCleanupMessage}${pdfCleanupMessage}`,
             post: toBlogSummary(post, frontendUrl)
         });
     } catch (error) {
         if (uploadedImageUrl) await removeNewBlogImage(uploadedImageUrl);
+        if (uploadedPdfUrl) await removeNewBlogPdf(uploadedPdfUrl);
         if (error.statusCode) return res.status(error.statusCode).json({ message: error.message });
         if (error && error.code === 11000) {
             return res.status(409).json({ message: 'A blog with this title already exists; choose a different title' });
@@ -792,8 +1003,9 @@ app.delete('/api/admin/blogs/:id', requireAdminKey, async (req, res) => {
     try {
         const post = await BlogPost.findByIdAndDelete(req.params.id);
         if (!post) return res.status(404).json({ message: 'Blog post not found' });
-        const cleanupMessage = await cleanupBlogImageIfUnused(post.imageUrl);
-        return res.json({ message: `Blog deleted successfully.${cleanupMessage}` });
+        const imageCleanupMessage = await cleanupBlogImageIfUnused(post.imageUrl);
+        const pdfCleanupMessage = await cleanupBlogPdfIfUnused(post.articlePdfUrl);
+        return res.json({ message: `Blog deleted successfully.${imageCleanupMessage}${pdfCleanupMessage}` });
     } catch (error) {
         if (error && error.name === 'CastError') {
             return res.status(400).json({ message: 'Invalid blog post ID' });

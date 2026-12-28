@@ -1,3 +1,5 @@
 node_modules
 .env
 uploads/blog-images/
+uploads/blog-pdfs/
+uploads/question-pdfs/

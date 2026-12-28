@@ -37,6 +37,17 @@ const blogPostSchema = new mongoose.Schema({
     trim: true,
     default: ''
   },
+  articlePdfUrl: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  articlePdfName: {
+    type: String,
+    trim: true,
+    maxlength: 255,
+    default: ''
+  },
   tags: {
     type: [String],
     default: []
