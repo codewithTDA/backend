@@ -29,7 +29,6 @@ const backendPublicUrl = (
 const blogImageDirectory = path.join(__dirname, 'uploads', 'blog-images');
 const blogPdfDirectory = path.join(__dirname, 'uploads', 'blog-pdfs');
 const questionPdfDirectory = path.join(__dirname, 'uploads', 'question-pdfs');
-const pdfJsBuildDirectory = path.join(__dirname, 'node_modules', 'pdfjs-dist', 'build');
 const blogUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 15 * 1024 * 1024 }
@@ -65,24 +64,6 @@ app.use(cors({
     },
     credentials: true
 }));
-app.get('/vendor/pdfjs/:asset', (req, res) => {
-    if (!['pdf.mjs', 'pdf.worker.mjs'].includes(req.params.asset)) {
-        return res.sendStatus(404);
-    }
-
-    res.set({
-        'Cache-Control': 'public, max-age=604800, immutable',
-        'X-Content-Type-Options': 'nosniff'
-    });
-    return res.type('application/javascript').sendFile(
-        path.join(pdfJsBuildDirectory, req.params.asset),
-        (error) => {
-            if (!error) return;
-            console.error('PDF.js asset error:', error);
-            if (!res.headersSent) res.status(500).end('Unable to load PDF viewer');
-        }
-    );
-});
 app.use('/uploads/blog-images', express.static(blogImageDirectory, {
     maxAge: '7d',
     setHeaders(response) {
