@@ -40,9 +40,15 @@ const ictAnswerSchema = new mongoose.Schema({
   },
   answer: {
     type: String,
-    required: true,
+    default: '',
     trim: true,
     maxlength: 40000
+  },
+  htmlContent: {
+    type: String,
+    trim: true,
+    maxlength: 40000,
+    default: ''
   },
   answerPdfUrl: {
     type: String,

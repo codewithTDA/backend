@@ -22,9 +22,15 @@ const blogPostSchema = new mongoose.Schema({
   },
   body: {
     type: String,
-    required: true,
+    default: '',
     trim: true,
     maxlength: 100000
+  },
+  htmlContent: {
+    type: String,
+    trim: true,
+    maxlength: 100000,
+    default: ''
   },
   author: {
     type: String,

@@ -323,6 +323,7 @@ app.get('/api/ictanswer/:slug', async (req, res) => {
         return res.json({
             ...answer.toObject(),
             answer: sanitizeHtml(answer.answer, blogHtmlOptions),
+            htmlContent: sanitizeHtml(answer.htmlContent || '', pastedHtmlOptions),
             answerPdfUrl: toPublicQuestionPdfUrl(answer.answerPdfUrl)
         });
     } catch (error) {
@@ -614,9 +615,41 @@ async function removeNewBlogPdf(pdfUrl) {
 }
 
 const blogHtmlOptions = {
-    allowedTags: ['h2', 'h3', 'p', 'strong', 'em', 'u', 's', 'ol', 'ul', 'li', 'blockquote', 'a', 'br'],
-    allowedAttributes: { a: ['href', 'target', 'rel'] },
+    allowedTags: ['h2', 'h3', 'p', 'strong', 'em', 'u', 's', 'ol', 'ul', 'li', 'blockquote', 'a', 'br', 'span'],
+    allowedAttributes: { a: ['href', 'target', 'rel'], span: ['style'] },
+    allowedStyles: {
+        span: {
+            color: [
+                /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i,
+                /^(?:rgb|rgba|hsl|hsla)\([\w.%+\/, -]+\)$/i,
+                /^[a-z]{3,20}$/i
+            ],
+            'background-color': [
+                /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i,
+                /^(?:rgb|rgba|hsl|hsla)\([\w.%+\/, -]+\)$/i,
+                /^[a-z]{3,20}$/i
+            ]
+        }
+    },
     allowedSchemes: ['http', 'https', 'mailto']
+};
+
+// Embedded CSS is rendered only inside sandboxed previews with scripts disabled.
+const pastedHtmlOptions = {
+    allowedTags: [
+        ...sanitizeHtml.defaults.allowedTags,
+        'html', 'head', 'body', 'title', 'meta', 'style', 'main', 'header',
+        'footer', 'section', 'article', 'span', 'figure', 'figcaption', 'picture',
+        'source', 'video', 'audio', 'details', 'summary', 'mark', 'small', 'time'
+    ],
+    allowedAttributes: {
+        '*': ['class', 'id', 'style', 'title', 'lang', 'dir', 'width', 'height', 'align', 'color', 'bgcolor'],
+        a: ['href', 'target', 'rel'],
+        img: ['src', 'alt', 'width', 'height', 'loading'],
+        meta: ['charset', 'name', 'content']
+    },
+    allowedSchemes: ['http', 'https', 'mailto', 'data'],
+    allowVulnerableTags: true
 };
 
 function requireAdminKey(req, res, next) {
@@ -633,7 +666,18 @@ function requireAdminKey(req, res, next) {
     return next();
 }
 
+function hasRenderableHtmlContent(html) {
+    return /<(?:p|h[1-6]|div|span|main|header|footer|section|article|table|img|video|audio|ul|ol|blockquote|pre|hr)\b/i.test(html);
+}
+
 function getQuestionInput(input) {
+    if (input.htmlContent !== undefined && typeof input.htmlContent !== 'string') {
+        return { error: 'HTML content must be text' };
+    }
+    if ((typeof input.answer === 'string' && input.answer.length > 40000) ||
+        (typeof input.htmlContent === 'string' && input.htmlContent.length > 40000)) {
+        return { error: 'A question field exceeds the allowed length' };
+    }
     const language = typeof input.language === 'string' ? input.language.trim().toLowerCase() : '';
     const subject = typeof input.subject === 'string' ? input.subject.trim() : '';
     const question = typeof input.question === 'string' ? input.question.trim() : '';
@@ -641,15 +685,20 @@ function getQuestionInput(input) {
     const answer = typeof input.answer === 'string'
         ? sanitizeHtml(input.answer.trim(), blogHtmlOptions)
         : '';
+    const htmlContent = typeof input.htmlContent === 'string'
+        ? sanitizeHtml(input.htmlContent.trim(), pastedHtmlOptions)
+        : '';
     const answerText = sanitizeHtml(answer, { allowedTags: [], allowedAttributes: {} }).trim();
+    const htmlText = sanitizeHtml(htmlContent, { allowedTags: [], allowedAttributes: {} }).trim();
     if (!['en', 'hi'].includes(language)) {
         return { error: 'Language must be en or hi' };
     }
-    if (!subject || !question || !answerText) {
+    if (!subject || !question ||
+        (!answerText && !htmlText && !hasRenderableHtmlContent(htmlContent))) {
         return { error: 'Subject, question, and answer are required' };
     }
     if (subject.length > 120 || question.length > 300 ||
-        summary.length > 500 || answer.length > 40000) {
+        summary.length > 500 || answer.length > 40000 || htmlContent.length > 40000) {
         return { error: 'A question field exceeds the allowed length' };
     }
     if (input.summary !== undefined && typeof input.summary !== 'string') {
@@ -662,7 +711,8 @@ function getQuestionInput(input) {
             subject,
             question,
             summary: summary || question.slice(0, 500),
-            answer
+            answer,
+            htmlContent
         }
     };
 }
@@ -791,7 +841,10 @@ app.put('/api/admin/ictanswer/:slug', requireAdminKey, parseQuestionPdfUpload, a
 });
 
 function getBlogInput(input) {
-    const { title, summary, body, author, imageUrl } = input || {};
+    const { title, summary, body, htmlContent, author, imageUrl } = input || {};
+    if (htmlContent !== undefined && typeof htmlContent !== 'string') {
+        return { error: 'HTML content must be text' };
+    }
     let tags = input && input.tags;
     if (typeof tags === 'string') {
         try {
@@ -802,10 +855,13 @@ function getBlogInput(input) {
     }
     if (typeof title !== 'string' || !title.trim() ||
         typeof summary !== 'string' || !summary.trim() ||
-        typeof body !== 'string' || !body.trim()) {
+        (!(typeof body === 'string' && body.trim()) &&
+            !(typeof htmlContent === 'string' && htmlContent.trim()))) {
         return { error: 'Title, summary, and article body are required' };
     }
-    if (title.trim().length > 160 || summary.trim().length > 320 || body.length > 100000 ||
+    if (title.trim().length > 160 || summary.trim().length > 320 ||
+        (typeof body === 'string' && body.length > 100000) ||
+        (typeof htmlContent === 'string' && htmlContent.length > 100000) ||
         (typeof author === 'string' && author.trim().length > 100)) {
         return { error: 'A text field exceeds the allowed length' };
     }
@@ -826,8 +882,11 @@ function getBlogInput(input) {
         return { error: 'Tags must be up to 10 text values, each 40 characters or fewer' };
     }
 
-    const safeBody = sanitizeHtml(body, blogHtmlOptions);
-    if (!sanitizeHtml(safeBody, { allowedTags: [], allowedAttributes: {} }).trim()) {
+    const safeBody = sanitizeHtml(typeof body === 'string' ? body : '', blogHtmlOptions);
+    const safeHtmlContent = sanitizeHtml(typeof htmlContent === 'string' ? htmlContent : '', pastedHtmlOptions);
+    const bodyText = sanitizeHtml(safeBody, { allowedTags: [], allowedAttributes: {} }).trim();
+    const htmlText = sanitizeHtml(safeHtmlContent, { allowedTags: [], allowedAttributes: {} }).trim();
+    if (!bodyText && !htmlText && !hasRenderableHtmlContent(safeHtmlContent)) {
         return { error: 'Article body must contain readable text' };
     }
     return {
@@ -835,6 +894,7 @@ function getBlogInput(input) {
             title: title.trim(),
             summary: summary.trim(),
             body: safeBody,
+            htmlContent: safeHtmlContent,
             author: typeof author === 'string' && author.trim()
                 ? author.trim()
                 : 'LegalNotes Editorial Team',
@@ -921,6 +981,7 @@ app.get('/api/blogs/:slug', async (req, res) => {
         return res.json({
             ...toBlogSummary(post, frontendUrl),
             body: sanitizeHtml(post.body, blogHtmlOptions),
+            htmlContent: sanitizeHtml(post.htmlContent || '', pastedHtmlOptions),
             articlePdfUrl: toPublicBlogPdfUrl(post.articlePdfUrl),
             articlePdfName: post.articlePdfName || '',
             updatedAt: post.updatedAt
@@ -949,7 +1010,7 @@ app.delete('/api/admin/ictanswer/:slug', requireAdminKey, async (req, res) => {
 app.get('/api/admin/blogs', requireAdminKey, async (req, res) => {
     try {
         const posts = await BlogPost.find().sort({ updatedAt: -1 })
-            .select('title slug summary body author imageUrl articlePdfUrl articlePdfName tags createdAt updatedAt published');
+            .select('title slug summary body htmlContent author imageUrl articlePdfUrl articlePdfName tags createdAt updatedAt published');
         return res.json({
             results: posts.map((post) => ({
                 ...toBlogSummary(post, frontendUrl),
@@ -957,6 +1018,7 @@ app.get('/api/admin/blogs', requireAdminKey, async (req, res) => {
                 articlePdfUrl: toPublicBlogPdfUrl(post.articlePdfUrl),
                 articlePdfName: post.articlePdfName || '',
                 body: sanitizeHtml(post.body, blogHtmlOptions),
+                htmlContent: sanitizeHtml(post.htmlContent || '', pastedHtmlOptions),
                 updatedAt: post.updatedAt,
                 published: post.published
             }))
